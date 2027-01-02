@@ -144,7 +144,7 @@ process.
 
 Full recipient/amount enforcement — spend caps, allowlists, per-transaction limits — is native and automatic for SAC token transfers (`transfer`/`transfer_from`), since these are the calls whose arguments the Soroban auth context exposes for inspection. For other Soroban contract calls made by the guarded account (arbitrary DEX/lending/protocol calls), the policy engine still enforces account-level gates — admin freeze, dead-man switch, pause, and the active window (`active_from` / `active_until`) — but per-call amount/recipient limits and rolling-window spend accounting are not applied to non-SAC calls; extending fine-grained enforcement to arbitrary calls is tracked as a v2 item, not implied as already covered. Full statement: [SPEC §2](SPEC.md#2-enforcement-scope--sac-token-calls-vs-every-other-soroban-call-required-framing) (canonical; this paragraph is kept word-for-word identical by `scripts/check-enforcement-scope.sh`). Elaborated with tables in [docs/enforcement-scope.md](docs/enforcement-scope.md).
 
-A SAC context is only classified as a transfer when the guarded account is the `from` party; `transfer_from` additionally requires the guarded account to be the `spender`. A context naming another party (even with the guard as `to`) is denied as `UnknownContract` and is never scored against the window. Party binding is specified in [SPEC §6.2](SPEC.md#62-asset-sac-calls--fully-enforced).
+A SAC context is only classified as a transfer when the guarded account is the `from` party for `transfer`; for `transfer_from`, the guarded account must be the `spender` (args[0] in SEP-41 order `(spender, from, to, amount)`), while the `from` holder is args[1]. A context naming another party (for example the guard only as `to`, or a `transfer_from` whose spender is not the guard) is denied as `UnknownContract` and is never scored against the window. Party binding is specified in [SPEC §6.2](SPEC.md#62-asset-sac-calls--fully-enforced).
 
 **Maximum exposure.** For a policy with `per_tx_cap = P`, `window_cap = W`, and
 `window_secs = S`: both disabled → balance-limited; per-tx only → `P` per call,
@@ -446,15 +446,17 @@ read -rsp "Agent secret: " AGENT_SECRET; echo; export AGENT_SECRET
   --asset CBLQLJAG72M4XQRJMQHSKYIFVHQD7LNTNOQH2GRMCMBWMSLBSLTGTJC7 \
   --to GDUYLFVFLVISVOM5FK5KTBA446VQQ7NBRRFMLNLKLISKL26LJGKUVRRX \
   --amount 1100
-# BLOCKED (pre-broadcast, enforced simulation)
+# BLOCKED (pre-broadcast, guard auth_checked)
 # diagnostic event: auth_checked, blocked, per_tx_cap_exceeded
 # broadcast: no
 ```
 
 The example exceeds the fixture policy's `per_tx_cap: 1000`. Exit codes:
 `0` means signed simulation admitted the call, `1` means signed simulation
-blocked it, and `2` means the unsigned simulation was inconclusive. The secret
-is optional: without `AGENT_SECRET` the tool retrieves the
+blocked it, and `2` means the unsigned simulation was inconclusive. With
+`--expect-blocked`, `0` means only that the guard policy blocked the call: an
+admitted call, a non-policy rejection, or a transaction that fails on-chain exits
+`1`. The secret is optional: without `AGENT_SECRET` the tool retrieves the
 registered public key and estimates a fee, but cannot sign the custom-account
 authorization, so it cannot establish whether `__check_auth` will admit the
 transfer. The command above prompts without echo so the secret is not saved in
@@ -774,10 +776,10 @@ When submitting transactions via `agent-tx` (run `agent-tx --help` for usage and
 
 | Error Class / Code | What Happened | Exact Flag / Remediation | SPEC Ref / Notes |
 |---|---|---|---|
-| `tx_insufficient_fee` / `insufficient` | The transaction inclusion fee or resource fee was lower than the network minimum or insufficient to cover the footprint. | Resubmit with a higher fee or use `--fee-multiplier <VAL>` (or bump resource fee / inclusion fee) to satisfy network pricing. | Stellar Core transaction pre-check |
+| `tx_insufficient_fee` / `insufficient` | The transaction inclusion fee or resource fee was lower than the network minimum or insufficient to cover the footprint. | Resubmit with a higher inclusion fee: `agent-tx` accepts `--inclusion-fee <stroops>`, and `stellar contract invoke` accepts `--inclusion-fee <stroops>` (the deprecated `--fee` is an alias). The resource fee comes from simulation; `stellar contract invoke` also accepts `--resource-fee <stroops>` to override it. | Stellar Core transaction pre-check |
 | `tx_bad_seq` / `seq` | Sequence number collision or mismatch. The source account sequence has advanced or needs a refresh. | Fetch the latest account sequence from RPC (`agent-tx` fetches this automatically on run) and resubmit with the correct sequence. | Stellar Core sequence check |
 | `tx_too_early` | Transaction precondition ledger bounds are not yet met (ledger time is before `min_ledger`). | Wait for the next ledger or check node time synchronization. | Preconditions check |
-| `tx_late_expiration` | Transaction or signature expiration ledger has passed (`max_ledger` or `signature_expiration_ledger`). | Increase the signature expiration ledger delta (`--sig-expiration-ledgers <VAL>`) and resubmit. | Signature expiration check |
+| `tx_late_expiration` | Transaction or signature expiration ledger has passed (`max_ledger` or `signature_expiration_ledger`). | No CLI flag sets this. `agent-tx` builds the expiration from the current ledger plus 10,000 ledgers, and `stellar contract invoke` derives it from the current ledger. Resubmit or re-run the command so a fresh expiration is built from the latest ledger; check the RPC endpoint is returning a current ledger. | Signature expiration check |
 
 ## Installation
 
@@ -820,8 +822,11 @@ agent-tx preflight --guard C... --asset C... --to G... --amount 1100 --network t
 
 - `--rpc-url <url>` still overrides the endpoint for a custom or self-hosted node.
   Passing `--network` *and* `--rpc-url` together is an error that names both flags
-  rather than a silent precedence rule. A preset's own URL given through `--rpc-url`
-  is recognised, and gets that preset's passphrase.
+  rather than a silent precedence rule. An `https://` preset URL given through
+  `--rpc-url` is recognised and gets that preset's passphrase, including with an
+  explicit port `:443`, a path, or different host letter case. A non-default port
+  or a plaintext `http://` URL is a custom endpoint: it is not mapped to a named
+  network and requires `--network-passphrase`.
 - `--network-passphrase <phrase>` overrides the passphrase — for a local
   `stellar standalone` instance or a fork.
 - Selecting mainnet, by preset or by URL, prints a one-line reminder to stderr: this
@@ -1212,6 +1217,10 @@ block a contributor can copy (see also
 [CONTRIBUTING.md](CONTRIBUTING.md#development-setup)):
 
 ```bash
+# Dependency policy: one run per lockfile (needs `cargo install --locked cargo-deny`)
+for crate in . tools/agent-tx benches fuzz; do
+  cargo deny --all-features --locked --manifest-path "$crate/Cargo.toml" --config deny.toml check
+done
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings   # -D warnings makes the Cargo.toml lint groups a gate
 cargo test
@@ -1239,7 +1248,7 @@ second run costs about 2 seconds on a warm `target` cache; a cold cache adds
 roughly two minutes of dependency compilation once (issue #121).
 
 Every push runs these gates on GitHub Actions (`.github/workflows/ci.yml`, job `ci`):
-format → unwrap/expect guard → clippy (`-D warnings`) → unit + integration tests
+dependency policy (root, `tools/agent-tx`, `benches`, `fuzz`) → format → unwrap/expect guard → clippy (`-D warnings`) → unit + integration tests
 (dev and release profiles) → public-API docs (`-D warnings`) → contract wasm build →
 README claim audit → docs link check → `agent-tx` format, clippy, tests, and build.
 The unwrap/expect guard is a grep over the enforcement sources and has no separate

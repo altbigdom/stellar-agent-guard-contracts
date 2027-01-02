@@ -48,16 +48,47 @@ jobs:
             ~/.cargo/git
             target
             tools/agent-tx/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'tools/agent-tx/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'tools/agent-tx/Cargo.lock', 'benches/Cargo.lock', 'fuzz/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
             ${{ runner.os }}-cargo-
 
-      - name: Dependency security and license policy
+      # Issue #768: the root is not a workspace, so a root run never sees the
+      # nested lockfiles. Each cargo project gets its own step, all judged by the
+      # root deny.toml. `--locked` fails on a stale lockfile instead of checking a
+      # graph that is not the committed one. `!cancelled()` lets every graph
+      # report even when an earlier one fails; the job still fails.
+      # Keep this list in sync with dependency-risk.yml and CONTRIBUTING.md.
+      - name: Dependency security and license policy (root)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           rust-version: "1.85.0"
-          arguments: --all-features
+          manifest-path: Cargo.toml
+          arguments: --all-features --locked --config deny.toml
+
+      - name: Dependency security and license policy (tools/agent-tx)
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: "1.85.0"
+          manifest-path: tools/agent-tx/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
+
+      - name: Dependency security and license policy (benches)
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: "1.85.0"
+          manifest-path: benches/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
+
+      - name: Dependency security and license policy (fuzz)
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: "1.85.0"
+          manifest-path: fuzz/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
 
       - name: Format check
         run: cargo fmt --check
@@ -134,6 +165,10 @@ jobs:
       - name: Verify documentation reachability
         run: scripts/verify-docs-reachability.sh
 
+      # Issue #744: deny-list CI check for SPEC coverage of Error variants.
+      - name: SPEC coverage (deny-list)
+        run: ./scripts/check-spec-coverage.sh
+
       # Issue #331: README, SPEC §2 and docs/enforcement-scope.md deliberately
       # duplicate the enforcement-scope paragraph for three audiences. This
       # gate keeps the copies word-for-word identical instead of relying on
@@ -159,17 +194,23 @@ jobs:
 
       - name: Agent submission tool build (tools/agent-tx)
         run: cargo build --release --manifest-path tools/agent-tx/Cargo.toml
-      - name: Install nightly for cargo-fuzz
-        uses: dtolnay/rust-toolchain@nightly
+      # Nightly is pinned by date so the fuzz smoke is reproducible; the policy
+      # is documented in rust-toolchain.toml. Keep this date in sync with
+      # .github/workflows/fuzz.yml.
+      - name: Install pinned nightly for cargo-fuzz
+        uses: dtolnay/rust-toolchain@master
+        id: nightly
+        with:
+          toolchain: nightly-2026-12-01
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
       - name: Seed valid PolicyConfig corpus
-        run: cargo +nightly run --manifest-path fuzz/Cargo.toml --bin seed-policy-config
+        run: cargo +${{ steps.nightly.outputs.name }} run --manifest-path fuzz/Cargo.toml --bin seed-policy-config
 
       - name: Fuzz PolicyConfig decoding and validation
-        run: cargo +nightly fuzz run policy_config_deserialization -- -max_total_time=60 -max_len=4096
+        run: cargo +${{ steps.nightly.outputs.name }} fuzz run policy_config_deserialization -- -max_total_time=60 -max_len=4096
 
       - name: Preserve fuzz crash reproducers
         if: failure()
